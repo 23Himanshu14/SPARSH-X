@@ -1,0 +1,219 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>SPARSH-X · RF Sentinel | ESP32 HTTP Dashboard</title>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0-beta3/css/all.min.css">
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body {
+      background: radial-gradient(ellipse at 20% 30%, #010a12, #000);
+      font-family: 'Segoe UI', monospace;
+      color: #eef5ff;
+      padding: 20px;
+    }
+    .container { max-width: 1300px; margin: auto; }
+    .card {
+      background: rgba(5, 15, 25, 0.75);
+      backdrop-filter: blur(5px);
+      border: 1px solid rgba(0, 229, 255, 0.3);
+      border-radius: 24px;
+      padding: 18px;
+      margin-bottom: 20px;
+    }
+    .badge {
+      background: #00e5ff22;
+      border-left: 3px solid #39ff14;
+      padding: 4px 12px;
+      font-size: 12px;
+      border-radius: 20px;
+      display: inline-block;
+    }
+    .rf-value { font-size: 48px; font-weight: bold; background: #031018; padding: 6px 18px; border-radius: 40px; }
+    .progress-bar {
+      background: #0a1420;
+      border-radius: 20px;
+      height: 12px;
+      margin: 10px 0;
+    }
+    .progress-fill {
+      background: linear-gradient(90deg, #00e5ff, #39ff14);
+      height: 12px;
+      border-radius: 20px;
+      width: 0%;
+    }
+    .wifi-item {
+      display: flex;
+      justify-content: space-between;
+      padding: 6px 0;
+      border-bottom: 1px solid #1e3a4d;
+    }
+    button {
+      background: #00e5ff22;
+      border: 1px solid #00e5ff;
+      color: #00e5ff;
+      padding: 8px 18px;
+      border-radius: 40px;
+      cursor: pointer;
+    }
+    input {
+      background: #031018;
+      border: 1px solid #00e5ff;
+      color: white;
+      padding: 8px 12px;
+      border-radius: 40px;
+      margin: 0 10px;
+    }
+    .grid-2 { display: grid; grid-template-columns: repeat(2, 1fr); gap: 20px; }
+    @media (max-width: 700px) { .grid-2 { grid-template-columns: 1fr; } }
+  </style>
+</head>
+<body>
+<div class="container">
+  <div class="card">
+    <div class="badge"><i class="fas fa-satellite-dish"></i> SPARSH · Live RF Monitor</div>
+    <h1 style="font-size: 2rem;">📡 Real RF Data from ESP32</h1>
+    <div>
+      <label>ESP32 IP :</label>
+      <input type="text" id="espIp" placeholder="192.168.1.xxx" value="">
+      <button id="connectHttpBtn"><i class="fas fa-plug"></i> Connect via HTTP</button>
+      <span id="connStatus" style="margin-left: 16px;">⚪ Not connected</span>
+    </div>
+  </div>
+
+  <div class="grid-2">
+    <div class="card">
+      <div class="card-title"><i class="fas fa-bolt"></i> LIVE RF POWER (ΔADC)</div>
+      <div><span class="rf-value" id="rfPowerDisplay">0</span> <span>Δ ADC</span></div>
+      <div class="progress-bar"><div class="progress-fill" id="rfBar"></div></div>
+      <div id="thresholdStatus">⚡ baseline calibrated</div>
+      <div id="eventLog">🟢 waiting for data...</div>
+    </div>
+    <div class="card">
+      <div class="card-title"><i class="fas fa-brain"></i> AI CLASSIFICATION</div>
+      <div style="font-size: 26px; font-weight: bold;" id="aiClassLabel">--</div>
+      <div>Anomaly score: <span id="anomalyScore">0%</span></div>
+      <div>Signal type: <strong id="signalType">--</strong></div>
+      <div id="aiInsight">--</div>
+    </div>
+  </div>
+
+  <div class="card">
+    <canvas id="liveChart" height="200" style="width:100%"></canvas>
+  </div>
+
+  <div class="grid-2">
+    <div class="card">
+      <div class="card-title"><i class="fas fa-wifi"></i> 2.4 GHz WiFi SCAN</div>
+      <div id="wifiList">Scanning...</div>
+    </div>
+    <div class="card">
+      <div class="card-title"><i class="fas fa-chart-line"></i> SYSTEM HEALTH</div>
+      <div id="sysHealth">Waiting for connection...</div>
+    </div>
+  </div>
+</div>
+
+<script>
+  let chart, updateInterval;
+  let currentIP = "";
+  let historyData = [];   // store last 40 RF signal values
+
+  // Connect via HTTP to ESP32
+  async function connectToESP() {
+    const ip = document.getElementById('espIp').value.trim();
+    if (!ip) { alert("Enter ESP32 IP address (e.g., 192.168.1.100)"); return; }
+    currentIP = ip;
+    document.getElementById('connStatus').innerHTML = `<i class="fas fa-spinner fa-pulse"></i> Connecting to ${ip}...`;
+    // Test /data endpoint
+    try {
+      const res = await fetch(`http://${ip}/data`);
+      if (!res.ok) throw new Error("HTTP error");
+      const data = await res.json();
+      document.getElementById('connStatus').innerHTML = `<span style="color:#39ff14;">✅ Connected to ${ip}</span>`;
+      if (updateInterval) clearInterval(updateInterval);
+      updateInterval = setInterval(() => fetchAllData(ip), 500);
+      fetchAllData(ip); // immediate
+      fetchWifi(ip);
+      setInterval(() => fetchWifi(ip), 10000);
+    } catch(e) {
+      document.getElementById('connStatus').innerHTML = `❌ Cannot reach ${ip} – check IP or ESP32 web server`;
+      console.error(e);
+    }
+  }
+
+  async function fetchAllData(ip) {
+    try {
+      const res = await fetch(`http://${ip}/data`);
+      const data = await res.json();
+      updateUI(data);
+      // also fetch history for chart if needed
+      const histRes = await fetch(`http://${ip}/history`);
+      const history = await histRes.json();
+      updateChart(history);
+    } catch(e) { console.warn(e); }
+  }
+
+  async function fetchWifi(ip) {
+    try {
+      const res = await fetch(`http://${ip}/wifi`);
+      const nets = await res.json();
+      const container = document.getElementById('wifiList');
+      if (nets.length === 0) { container.innerHTML = "No networks found."; return; }
+      container.innerHTML = nets.map(n => `<div class="wifi-item"><span><i class="fas fa-wifi"></i> ${n.ssid}</span><span>${n.rssi} dBm</span></div>`).join('');
+    } catch(e) { console.warn(e); }
+  }
+
+  function updateUI(data) {
+    const signal = data.signal;      // ADC delta
+    document.getElementById('rfPowerDisplay').innerHTML = Math.floor(signal);
+    let percent = Math.min(100, (signal / 120) * 100);
+    document.getElementById('rfBar').style.width = percent + "%";
+    let status = data.status;
+    document.getElementById('thresholdStatus').innerHTML = status === "DANGER" ? "⚠️ HIGH RF DANGER!" : `⚡ Status: ${status}`;
+    document.getElementById('eventLog').innerHTML = `📡 ${new Date().toLocaleTimeString()} | RF: ${signal} | SNR: ${data.snr.toFixed(1)} dB`;
+    // AI classification (simple mapping from status)
+    let aiClass = status, anomaly = data.anomaly * 100;
+    document.getElementById('aiClassLabel').innerHTML = status;
+    document.getElementById('anomalyScore').innerHTML = Math.floor(anomaly) + "%";
+    document.getElementById('signalType').innerHTML = data.signal_class;
+    document.getElementById('aiInsight').innerHTML = `noise floor ${data.noise_floor.toFixed(1)} dBm | detections: ${data.detections}`;
+    // system health
+    document.getElementById('sysHealth').innerHTML = `Uptime: ${data.uptime}s<br>WiFi RSSI: ${data.wifi_rssi} dBm<br>Baseline: ${data.baseline}<br>Source: ${data.source}`;
+  }
+
+  function updateChart(history) {
+    if (!history || history.length === 0) return;
+    let labels = history.map(h => new Date(h.ts).toLocaleTimeString());
+    let signals = history.map(h => h.adc);
+    if (signals.length > 60) signals = signals.slice(-60);
+    if (chart) {
+      chart.data.datasets[0].data = signals;
+      chart.update();
+    } else {
+      const ctx = document.getElementById('liveChart').getContext('2d');
+      chart = new Chart(ctx, {
+        type: 'line',
+        data: {
+          labels: labels,
+          datasets: [{
+            label: 'RF Signal (ΔADC)',
+            data: signals,
+            borderColor: '#39ff14',
+            borderWidth: 2,
+            fill: false,
+            tension: 0.2,
+            pointRadius: 0
+          }]
+        },
+        options: { responsive: true, maintainAspectRatio: true }
+      });
+    }
+  }
+
+  document.getElementById('connectHttpBtn').addEventListener('click', connectToESP);
+</script>
+</body>
+</html>
